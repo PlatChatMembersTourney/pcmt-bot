@@ -303,6 +303,9 @@ def detect_color_map(parsed_maps, teams, t1, t2):
 def auto_map_players(parsed_maps, color_map, teams, puuid_map):
     """Resolve each unique puuid to a PCMT name. Returns (mapping, unresolved)."""
     rosters = {abbr: {normalize(p): p for p in t.get("players", [])} for abbr, t in teams.items()}
+    # Every rostered player in the event, so one subbing for another team keeps their roster spelling
+    # (otherwise their in-game name, e.g. "Night", becomes a second player next to "night")
+    everyone = {k: v for r in rosters.values() for k, v in r.items()}
     mapping, unresolved = {}, []
     seen = {}
     for i, api in enumerate(parsed_maps):
@@ -314,12 +317,16 @@ def auto_map_players(parsed_maps, color_map, teams, puuid_map):
                 if pu in seen:
                     continue
                 seen[pu] = True
-                roster = rosters.get(assigned, {})
                 known = puuid_map.get(pu)
                 name = known or p["riot_name"]
-                # Roster spelling wins, so casing stays consistent
-                mapping[pu] = roster.get(normalize(name)) or roster.get(normalize(p["riot_name"])) or name
-                if not known and normalize(name) not in roster:
+                # Roster spelling wins, so casing stays consistent: the team's own roster first, then any roster
+                # in the event (a sub)
+                for roster in (rosters.get(assigned, {}), everyone):
+                    spelled = roster.get(normalize(name)) or roster.get(normalize(p["riot_name"]))
+                    if spelled:
+                        break
+                mapping[pu] = spelled or name
+                if not known and not spelled:
                     unresolved.append(f"{p['riot_name']}#{p['riot_tag']} ({assigned})")
     return mapping, unresolved
 
