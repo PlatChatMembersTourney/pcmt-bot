@@ -28,11 +28,12 @@ from collections import defaultdict
 import requests
 from dotenv import load_dotenv
 
+from data_helpers import load_puuid_map
+
 load_dotenv()
 
 MATCH_BASE = "https://api.henrikdev.xyz/valorant/v2/match"
 API_KEY = os.getenv("HENRIK_API_KEY")
-PUUID_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "puuid_map.json")
 
 UUID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
@@ -43,13 +44,6 @@ TRADE_WINDOW_MS = 5000
 def die(msg):
     print(msg)
     sys.exit(1)
-
-
-def load_puuid_map():
-    if os.path.exists(PUUID_MAP_FILE):
-        with open(PUUID_MAP_FILE) as f:
-            return json.load(f)
-    return {}
 
 
 def fetch_match(match_id):

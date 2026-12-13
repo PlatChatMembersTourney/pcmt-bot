@@ -8,8 +8,8 @@ import discord
 from dotenv import load_dotenv
 
 from data_helpers import (
-    BASE_DIR, list_regions, list_seasons, load_teams, load_matches,
-    match_file_path, matches_dir,
+    list_regions, list_seasons, load_teams, load_matches,
+    match_file_path, matches_dir, load_puuid_map, save_puuid_map,
 )
 from build import build_and_sync
 from stitch import accumulate
@@ -17,24 +17,10 @@ from stitch import accumulate
 load_dotenv()
 
 HENRIK_API_BASE = "https://api.henrikdev.xyz/valorant/v2/match"
-PUUID_MAP_FILE = os.path.join(BASE_DIR, "puuid_map.json")
 
 
 def get_api_key():
     return os.getenv("HENRIK_API_KEY")
-
-
-# puuid -> pcmt player name, learned over time
-def load_puuid_map():
-    if os.path.exists(PUUID_MAP_FILE):
-        with open(PUUID_MAP_FILE) as f:
-            return json.load(f)
-    return {}
-
-
-def save_puuid_map(pmap):
-    with open(PUUID_MAP_FILE, "w") as f:
-        json.dump(pmap, f, indent=2)
 
 
 def normalize(s):
@@ -301,34 +287,76 @@ def detect_color_map(parsed_maps, teams, t1, t2):
 
 
 def auto_map_players(parsed_maps, color_map, teams, puuid_map):
-    """Resolve each unique puuid to a PCMT name. Returns (mapping, unresolved)."""
+    """Resolve each account (puuid) in the game to a PCMT name.
+
+    Returns (mapping, how): mapping is puuid -> name; how is puuid -> (status, riot_id, team), status one of
+      "known"      - in the puuid map
+      "guessed"    - an unseen account whose in-game name is a rostered player's (saved to the map - worth a check)
+      "unresolved" - unseen and not on any roster: kept under its Riot name, shows as a sub
+      "clash"      - unseen, with the in-game name of a player already in this game: kept as "Name#tag" so the two
+                     don't merge into one player
+    """
     rosters = {abbr: {normalize(p): p for p in t.get("players", [])} for abbr, t in teams.items()}
     # Every rostered player in the event, so one subbing for another team keeps their roster spelling
     # (otherwise their in-game name, e.g. "Night", becomes a second player next to "night")
     everyone = {k: v for r in rosters.values() for k, v in r.items()}
-    mapping, unresolved = {}, []
-    seen = {}
+
+    def roster_spelling(name, team):
+        """(spelling, on the team's own roster) - the team's roster first, then any roster in the event."""
+        if normalize(name) in rosters.get(team, {}):
+            return rosters[team][normalize(name)], True
+        return everyone.get(normalize(name)), False
+
+    # Each account once, with the team it played for in its first map
+    players = {}
     for i, api in enumerate(parsed_maps):
-        cmap = color_map[i]
         for color in ("red", "blue"):
-            assigned = cmap[color]
             for p in api[f"{color}_players"]:
-                pu = p["puuid"]
-                if pu in seen:
-                    continue
-                seen[pu] = True
-                known = puuid_map.get(pu)
-                name = known or p["riot_name"]
-                # Roster spelling wins, so casing stays consistent: the team's own roster first, then any roster
-                # in the event (a sub)
-                for roster in (rosters.get(assigned, {}), everyone):
-                    spelled = roster.get(normalize(name)) or roster.get(normalize(p["riot_name"]))
-                    if spelled:
-                        break
-                mapping[pu] = spelled or name
-                if not known and not spelled:
-                    unresolved.append(f"{p['riot_name']}#{p['riot_tag']} ({assigned})")
-    return mapping, unresolved
+                players.setdefault(p["puuid"], (p, color_map[i][color]))
+
+    mapping, how = {}, {}
+    # 1. Known accounts: the map's name, in roster spelling when rostered. Never their in-game name - accounts get
+    #    renamed, and a known player who isn't rostered this season keeps their name
+    for pu, (p, team) in players.items():
+        if pu in puuid_map:
+            mapping[pu] = roster_spelling(puuid_map[pu], team)[0] or puuid_map[pu]
+            how[pu] = ("known", f"{p['riot_name']}#{p['riot_tag']}", team)
+    taken = {normalize(name) for name in mapping.values()}
+
+    # 2. Unseen accounts, by in-game name - one on its own team's roster first, so it wins a tie with a stranger
+    unseen = [(pu, p, team, *roster_spelling(p["riot_name"], team))
+              for pu, (p, team) in players.items() if pu not in mapping]
+    for pu, p, team, spelled, own in sorted(unseen, key=lambda u: not u[4]):
+        riot_id = f"{p['riot_name']}#{p['riot_tag']}"
+        if spelled and normalize(spelled) not in taken:
+            mapping[pu], status = spelled, "guessed"
+            taken.add(normalize(spelled))
+        elif spelled:
+            mapping[pu], status = riot_id, "clash"
+        else:
+            mapping[pu], status = p["riot_name"], "unresolved"
+        how[pu] = (status, riot_id, team)
+    return mapping, how
+
+
+def account_report(mapping, how):
+    """Lines for the channel message about accounts that weren't in the puuid map, with their puuids so they can be
+    added by hand (src/data/puuid_map.json in pcmt2)."""
+    def entries(status, show_name):
+        return [f"- `{riot_id}` ({team})" + (f" -> **{mapping[pu]}**" if show_name else "") + f" `{pu}`"
+                for pu, (s, riot_id, team) in how.items() if s == status]
+
+    lines = []
+    guessed = entries("guessed", True)
+    if guessed:
+        lines += ["New accounts matched by in-game name (saved to the puuid map, double-check them):", *guessed]
+    clash = entries("clash", False)
+    if clash:
+        lines += ["New accounts with the name of another player in this game (kept as Name#tag, not saved):", *clash]
+    unresolved = entries("unresolved", False)
+    if unresolved:
+        lines += ["Couldn't match (kept Riot name, will show as sub; add to the puuid map if needed):", *unresolved]
+    return lines
 
 
 # Assembly
@@ -440,6 +468,83 @@ def build_match_json(skeleton, parsed_maps, color_map, player_mapping, veto, str
     return result
 
 
+# Importing a played game - shared by /match (LinksModal) and !gameimport (bot.py)
+class ImportFailed(Exception):
+    """A problem to show the user as is (bad link, API error, game already played, ...)."""
+
+
+# One import at a time: each one rebuilds and pushes, and two at once could also import the same game twice
+_import_lock = asyncio.Lock()
+
+
+async def import_played_match(region, season, match_id, veto, urls, stream):
+    """Fetch the maps from the tracker links, save the upcoming game `match_id` as played, learn the puuids and
+    rebuild/push. Returns the summary to post in the channel; raises ImportFailed with a message for the user."""
+    api_key = get_api_key()
+    if not api_key:
+        raise ImportFailed("No HENRIK_API_KEY set. Add it to your .env and restart the bot.")
+    if not urls:
+        raise ImportFailed("No links found.")
+
+    loop = asyncio.get_running_loop()
+    parsed_maps = []
+    for i, url in enumerate(urls):
+        mid = extract_match_id(url)
+        if not mid:
+            raise ImportFailed(f"Map {i+1}: couldn't find a match id in that URL.")
+        try:
+            data = await loop.run_in_executor(None, fetch_match, mid, api_key)
+            parsed_maps.append(parse_api_match(data))
+        except Exception as e:
+            raise ImportFailed(f"Map {i+1}: {e}") from e
+
+    async with _import_lock:
+        # Checked inside the lock, so a game can't be imported twice
+        skeleton = next((m for m in load_matches(region, season) if m["id"] == match_id), None)
+        if skeleton is None:
+            raise ImportFailed(f"No game `{match_id}` in {region.upper()} {season}. Set it up with /upcoming first.")
+        if skeleton.get("completed"):
+            raise ImportFailed(f"`{match_id}` has already been played.")
+
+        teams = load_teams(region, season)
+        t1, t2 = skeleton["team1"], skeleton["team2"]
+        color_map, low_conf = detect_color_map(parsed_maps, teams, t1, t2)
+
+        try:
+            puuid_map = load_puuid_map()
+        except FileNotFoundError as e:
+            raise ImportFailed(str(e)) from e
+        player_mapping, how = auto_map_players(parsed_maps, color_map, teams, puuid_map)
+
+        match = build_match_json(skeleton, parsed_maps, color_map, player_mapping, veto, stream)
+
+        os.makedirs(matches_dir(region, season), exist_ok=True)
+        with open(match_file_path(region, season, match["id"]), "w") as f:
+            json.dump(match, f, indent=2)
+
+        # Learn puuid -> name for known accounts (in their roster spelling) and name matches - never the fallbacks
+        for pu, name in player_mapping.items():
+            if how[pu][0] in ("known", "guessed"):
+                puuid_map[pu] = name
+        save_puuid_map(puuid_map)
+
+        # Rebuild off the event loop
+        build_note = await loop.run_in_executor(
+            None, build_and_sync, region, season,
+            f"bot: add match {match['id']} ({region}/{season})")
+
+    lines = [
+        f"Saved **{match['team1Name']} {match['score1']} - {match['score2']} {match['team2Name']}**",
+        f"{match['stage']} | {len(parsed_maps)} map(s) | id `{match['id']}`",
+    ]
+    if low_conf:
+        maps_txt = ", ".join(parsed_maps[i]["map_name"] for i in low_conf)
+        lines.append(f"Low-confidence team/color detection on: {maps_txt}. Double-check those.")
+    lines += account_report(player_mapping, how)
+    lines.append(build_note.strip() or "Build ran.")
+    return "\n".join(lines)
+
+
 # Discord UI
 class RegionSelect(discord.ui.Select):
     def __init__(self, regions):
@@ -501,72 +606,16 @@ class LinksModal(discord.ui.Modal, title="Tracker links"):
         v = self.parent_view
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        api_key = get_api_key()
-        if not api_key:
-            await interaction.followup.send(
-                "No HENRIK_API_KEY set. Add it to your .env and restart the bot.",
-                ephemeral=True)
-            return
-
         urls = [ln.strip() for ln in str(self.links.value).splitlines() if ln.strip()]
-        if not urls:
-            await interaction.followup.send("No links found.", ephemeral=True)
+        try:
+            summary = await import_played_match(
+                v.region, v.season, v.skeleton["id"], getattr(v, "veto_string", ""),
+                urls, str(self.stream.value).strip())
+        except ImportFailed as e:
+            await interaction.followup.send(str(e), ephemeral=True)
             return
 
-        loop = asyncio.get_running_loop()
-        parsed_maps = []
-        for i, url in enumerate(urls):
-            mid = extract_match_id(url)
-            if not mid:
-                await interaction.followup.send(f"Map {i+1}: couldn't find a match id in that URL.", ephemeral=True)
-                return
-            try:
-                data = await loop.run_in_executor(None, fetch_match, mid, api_key)
-                parsed_maps.append(parse_api_match(data))
-            except Exception as e:
-                await interaction.followup.send(f"Map {i+1}: {e}", ephemeral=True)
-                return
-
-        teams = load_teams(v.region, v.season)
-        t1, t2 = v.skeleton["team1"], v.skeleton["team2"]
-        color_map, low_conf = detect_color_map(parsed_maps, teams, t1, t2)
-
-        puuid_map = load_puuid_map()
-        player_mapping, unresolved = auto_map_players(parsed_maps, color_map, teams, puuid_map)
-
-        match = build_match_json(
-            v.skeleton, parsed_maps, color_map, player_mapping,
-            getattr(v, "veto_string", ""), str(self.stream.value).strip(),
-        )
-
-        os.makedirs(matches_dir(v.region, v.season), exist_ok=True)
-        with open(match_file_path(v.region, v.season, match["id"]), "w") as f:
-            json.dump(match, f, indent=2)
-
-        # Learn puuid -> name for confidently resolved players (not the fallbacks)
-        unresolved_names = {u.split("#")[0] for u in unresolved}
-        for pu, name in player_mapping.items():
-            if name not in unresolved_names:
-                puuid_map[pu] = name
-        save_puuid_map(puuid_map)
-
-        # Rebuild off the event loop
-        build_note = await loop.run_in_executor(
-            None, build_and_sync, v.region, v.season,
-            f"bot: add match {match['id']} ({v.region}/{v.season})")
-
-        lines = [
-            f"Saved **{match['team1Name']} {match['score1']} - {match['score2']} {match['team2Name']}**",
-            f"{match['stage']} | {len(parsed_maps)} map(s) | id `{match['id']}`",
-        ]
-        if low_conf:
-            maps_txt = ", ".join(parsed_maps[i]["map_name"] for i in low_conf)
-            lines.append(f"Low-confidence team/color detection on: {maps_txt}. Double-check those.")
-        if unresolved:
-            lines.append("Couldn't match (kept Riot name, will show as sub): " + ", ".join(unresolved))
-        lines.append(build_note.strip() or "Build ran.")
-
-        await interaction.channel.send("\n".join(lines))
+        await interaction.channel.send(summary)
         await interaction.followup.send("Saved — posted above.", ephemeral=True)
 
 

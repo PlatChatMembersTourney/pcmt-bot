@@ -64,12 +64,45 @@ def git_pull_all():
     return f"{'✅' if ok else '⚠️'} pcmt2 (data): {msg}"
 
 
+# puuid -> PCMT player name, learned after each game. It lives in the site repo's data folder so git_sync
+# commits and pushes it together with the game that taught it
+PUUID_MAP_FILE = os.path.join(EVENTS_DIR, "puuid_map.json")
+
+
+def load_puuid_map():
+    # Missing means pcmt2 hasn't been pulled since the map moved there - fail rather than start from an empty map,
+    # which the next game would save and push, wiping every learned account
+    if not os.path.exists(PUUID_MAP_FILE):
+        raise FileNotFoundError(f"No puuid map at {PUUID_MAP_FILE} - pull pcmt2 (/pull) first.")
+    with open(PUUID_MAP_FILE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_puuid_map(pmap):
+    # Sorted by puuid, so new entries land all over the file instead of all at the end: an entry added by the bot
+    # and one added by hand rarely touch the same lines, so they merge without conflicts. LF like the rest of the repo
+    with open(PUUID_MAP_FILE, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(dict(sorted(pmap.items())), f, indent=2)
+        f.write("\n")
+
+
 FORMATS = {"BO1": 1, "BO3": 3, "BO5": 5}
 
 
 # Folder layout is season-first: events/<season>/<region>/
 def event_dir(region, season):
     return os.path.join(EVENTS_DIR, season, region)
+
+
+def region_season(event_id):
+    """(region, season) for a site event id like "s4-na", from events.json's "path" ("s4/na"), or None."""
+    with open(os.path.join(EVENTS_DIR, "events.json"), encoding="utf-8") as f:
+        events = json.load(f)
+    for event in events:
+        if event.get("id") == event_id:
+            season, region = event["path"].split("/")
+            return region, season
+    return None
 
 
 def list_regions():

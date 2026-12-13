@@ -8,7 +8,10 @@ import match
 import delete
 import build_cmd
 import asyncio
-from data_helpers import list_regions, git_pull_all
+import base64
+import binascii
+import json
+from data_helpers import list_regions, git_pull_all, region_season
 from timezone import TZ_OFFSETS, set_user_tz
 from dropdown import UpcomingView
 
@@ -18,6 +21,9 @@ intents = discord.Intents.default()
 intents.message_content = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
+
+# The only channel !gameimport works in (GAMEIMPORT_CHANNEL_ID in .env overrides it)
+GAMEIMPORT_CHANNEL_ID = int(os.getenv("GAMEIMPORT_CHANNEL_ID", "1522406936044376115"))
 
 
 @bot.event
@@ -59,6 +65,59 @@ async def upcoming(interaction: discord.Interaction):
 @bot.tree.command(name="match", description="Fill in a played game from tracker links")
 async def match_cmd(interaction: discord.Interaction):
     await match.start(interaction)
+
+
+def parse_gameimport(payload):
+    """The !gameimport payload (base64 of a JSON object) -> (region, season, match_id, veto, urls, stream).
+    Raises ValueError with a message for the user."""
+    text = payload.strip().strip("`").strip()  # people may paste it inside a code block
+    text = "".join(text.split())  # and with line breaks
+    try:
+        # standard or URL-safe base64, padding optional
+        raw = base64.urlsafe_b64decode(text.replace("+", "-").replace("/", "_") + "=" * (-len(text) % 4))
+        data = json.loads(raw.decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        raise ValueError("That isn't base64-encoded JSON.")
+    if not isinstance(data, dict):
+        raise ValueError("The JSON should be an object with event, matchId, veto, trackerLinks and streamLink.")
+
+    event_id, match_id = data.get("event"), data.get("matchId")
+    if not isinstance(event_id, str) or not isinstance(match_id, str):
+        raise ValueError("`event` and `matchId` are required, e.g. `\"event\": \"s4-na\"`.")
+    found = region_season(event_id)
+    if not found:
+        raise ValueError(f"No event `{event_id}` in events.json.")
+    links = data.get("trackerLinks")
+    if not isinstance(links, list) or not links or not all(isinstance(u, str) for u in links):
+        raise ValueError("`trackerLinks` should be a list of tracker.gg match links, one per map.")
+    veto, stream = data.get("veto") or "", data.get("streamLink") or ""
+    if not isinstance(veto, str) or not isinstance(stream, str):
+        raise ValueError("`veto` and `streamLink` should be text.")
+
+    region, season = found
+    return region, season, match_id, veto.strip(), [u.strip() for u in links if u.strip()], stream.strip()
+
+
+@bot.command(name="gameimport")
+async def gameimport(ctx, *, payload: str = ""):
+    """!gameimport <base64 JSON>: fill in a played game, the same as /match."""
+    if ctx.channel.id != GAMEIMPORT_CHANNEL_ID:
+        return
+    if not payload:
+        await ctx.reply("Usage: `!gameimport <base64-encoded JSON>`")
+        return
+    try:
+        args = parse_gameimport(payload)
+    except ValueError as e:
+        await ctx.reply(str(e))
+        return
+    async with ctx.typing():
+        try:
+            summary = await match.import_played_match(*args)
+        except match.ImportFailed as e:
+            await ctx.reply(str(e))
+            return
+    await ctx.send(summary)
 
 
 @bot.tree.command(name="delete", description="Delete a scheduled game that hasn't been played")
