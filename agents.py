@@ -64,7 +64,9 @@ def generate_agent_stats(event_dir, matches):
             "comps": cnt,
             "pickPct": round(cnt / recorded, 3) if recorded else 0,
         } for agent, cnt in map_agent[map_name].items()]
-        agents.sort(key=lambda a: a["comps"], reverse=True)
+        # Ties by name: the agents come out of sets, whose order changes from run to run (Python randomizes string
+        # hashes), so without a tiebreak every rebuild would reshuffle agents with the same count
+        agents.sort(key=lambda a: (-a["comps"], a["agent"]))
 
         team_grid = {}
         for team in sorted(map_team_agents[map_name].keys()):
